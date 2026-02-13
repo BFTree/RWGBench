@@ -1,0 +1,35 @@
+# Core ML libraries
+torch>=2.0.0
+transformers>=4.30.0
+sentence-transformers>=2.2.0
+accelerate
+bitsandbytes
+
+# Retrieval systems
+faiss-cpu  # Use faiss-gpu if you have GPU
+rank-bm25  # Simple BM25 (pure Python)
+# pyserini  # Optional: Faster BM25 but requires Java
+
+# LLM APIs
+openai>=1.0.0  # For DeepSeek API (OpenAI-compatible)
+
+# Evaluation metrics
+rouge-score
+bert-score
+scikit-learn
+scipy
+
+# Utilities
+tqdm
+pandas
+numpy
+matplotlib
+seaborn
+jsonlines
+
+# Optional: Fast LLM inference
+# vllm  # For fast local LLM inference (requires GPU)
+
+# Optional: Better sentence splitting
+# spacy
+# en_core_web_sm  # python -m spacy download en_core_web_sm
