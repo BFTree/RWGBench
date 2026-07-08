@@ -71,7 +71,7 @@ Licensing note: arXiv papers use heterogeneous licenses. The release separates c
 ## Installation
 
 ```bash
-git clone <repository-url>
+git clone https://github.com/BFTree/RWGBench.git
 cd RWGBench
 pip install -r requirements.txt
 python scripts/download_assets.py
