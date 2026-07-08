@@ -24,7 +24,9 @@ class BM25Retriever:
     Uses pre-computed IDF and sparse operations for speed.
     """
 
-    def __init__(self, cache_dir: str = None, k1: float = 1.5, b: float = 0.75):
+    def __init__(self, cache_dir: str = None, k1: float = 1.5, b: float = 0.75,
+                 max_query_terms: int = 64, min_query_idf: float = 1.0,
+                 max_postings_per_term: int = 100000):
         """
         Initialize BM25 retriever.
 
@@ -32,10 +34,16 @@ class BM25Retriever:
             cache_dir: Directory to save/load cached index
             k1: BM25 k1 parameter (term frequency saturation)
             b: BM25 b parameter (length normalization)
+            max_query_terms: Maximum high-information query terms to score.
+            min_query_idf: Drop very common query terms below this IDF.
+            max_postings_per_term: Drop terms whose posting list is too broad.
         """
         self.k1 = k1
         self.b = b
         self.cache_dir = cache_dir
+        self.max_query_terms = max_query_terms
+        self.min_query_idf = min_query_idf
+        self.max_postings_per_term = max_postings_per_term
 
         # Index data structures
         self.doc_ids = []
@@ -45,6 +53,8 @@ class BM25Retriever:
         self.avgdl = 0  # average document length
         self.idf = {}  # term -> IDF score (pre-computed)
         self.inverted_index = {}  # term_id -> [(doc_idx, term_freq), ...]
+        self.doc_lens_array = None
+        self._posting_arrays = {}
 
         if self.cache_dir:
             os.makedirs(self.cache_dir, exist_ok=True)
@@ -76,6 +86,7 @@ class BM25Retriever:
             self.doc_lens.append(len(tokens))
 
         self.avgdl = sum(self.doc_lens) / len(self.doc_lens) if self.doc_lens else 0
+        self.doc_lens_array = np.asarray(self.doc_lens, dtype=np.float32)
 
         # Step 2: Build vocabulary and document frequencies
         print("Step 2/4: Building vocabulary...")
@@ -183,9 +194,81 @@ class BM25Retriever:
             self.k1 = data['k1']
             self.b = data['b']
 
+        self.doc_lens_array = np.asarray(self.doc_lens, dtype=np.float32)
+        self._posting_arrays = {}
+
         elapsed = time.time() - start_time
         print(f"✓ Index loaded: {len(self.doc_ids)} documents in {elapsed:.1f}s")
         return True
+
+    def _select_query_terms(self, query_tokens: List[str]) -> List[Tuple[int, int, float]]:
+        """
+        Select high-information query terms for scoring.
+
+        The old implementation iterated over every token in a full abstract or
+        introduction. For long scientific text this repeatedly scanned huge
+        posting lists for terms such as "the" and "method", turning one query
+        into tens or hundreds of millions of Python-loop updates. Standard BM25
+        query processing scores unique terms and removes stopword-like terms.
+        """
+        query_counts = Counter(query_tokens)
+        candidates = []
+
+        for term, query_tf in query_counts.items():
+            term_id = self.vocab.get(term)
+            if term_id is None:
+                continue
+
+            idf_score = self.idf.get(term, 0.0)
+            if idf_score <= 0:
+                continue
+
+            postings_len = len(self.inverted_index[term_id])
+            if idf_score < self.min_query_idf:
+                continue
+            if postings_len > self.max_postings_per_term:
+                continue
+
+            query_weight = 1.0 + log(query_tf)
+            priority = idf_score * query_weight
+            candidates.append((priority, term_id, query_tf, idf_score, postings_len))
+
+        # Fallback for very short or unusual queries: keep the best IDF terms,
+        # but still cap the count so one query cannot scan the whole corpus.
+        if not candidates:
+            for term, query_tf in query_counts.items():
+                term_id = self.vocab.get(term)
+                if term_id is None:
+                    continue
+                idf_score = self.idf.get(term, 0.0)
+                if idf_score <= 0:
+                    continue
+                postings_len = len(self.inverted_index[term_id])
+                query_weight = 1.0 + log(query_tf)
+                priority = idf_score * query_weight
+                candidates.append((priority, term_id, query_tf, idf_score, postings_len))
+
+        candidates.sort(key=lambda item: (item[0], item[3], -item[4]), reverse=True)
+        selected = candidates[:self.max_query_terms]
+        return [(term_id, query_tf, idf_score) for _, term_id, query_tf, idf_score, _ in selected]
+
+    def _get_posting_arrays(self, term_id: int) -> Tuple[np.ndarray, np.ndarray]:
+        """Return cached NumPy arrays for one posting list."""
+        cached = self._posting_arrays.get(term_id)
+        if cached is not None:
+            return cached
+
+        postings = self.inverted_index[term_id]
+        if postings:
+            doc_indices = np.fromiter((doc_idx for doc_idx, _ in postings), dtype=np.int32)
+            term_freqs = np.fromiter((freq for _, freq in postings), dtype=np.float32)
+        else:
+            doc_indices = np.empty(0, dtype=np.int32)
+            term_freqs = np.empty(0, dtype=np.float32)
+
+        cached = (doc_indices, term_freqs)
+        self._posting_arrays[term_id] = cached
+        return cached
 
     def retrieve(self, query: str, k: int = 20) -> List[Tuple[int, float]]:
         """
@@ -204,27 +287,26 @@ class BM25Retriever:
 
         # Tokenize query
         query_tokens = query.lower().split()
+        selected_terms = self._select_query_terms(query_tokens)
+        if not selected_terms:
+            return []
 
         # Initialize scores
         scores = np.zeros(len(self.doc_ids), dtype=np.float32)
 
-        # Score each document (only process docs that contain query terms)
-        for term in query_tokens:
-            if term not in self.vocab:
+        # Score documents containing selected terms. Posting lists are converted
+        # lazily to arrays so repeated queries do not pay Python-loop overhead.
+        for term_id, query_tf, idf_score in selected_terms:
+            doc_indices, term_freqs = self._get_posting_arrays(term_id)
+            if len(doc_indices) == 0:
                 continue
 
-            term_id = self.vocab[term]
-            idf_score = self.idf.get(term, 0)
-
-            # Process only documents containing this term (sparse operation)
-            for doc_idx, term_freq in self.inverted_index[term_id]:
-                doc_len = self.doc_lens[doc_idx]
-
-                # BM25 formula
-                # score = IDF * (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (doc_len / avgdl)))
-                numerator = term_freq * (self.k1 + 1)
-                denominator = term_freq + self.k1 * (1 - self.b + self.b * (doc_len / self.avgdl))
-                scores[doc_idx] += idf_score * (numerator / denominator)
+            query_weight = 1.0 + log(query_tf)
+            numerator = term_freqs * (self.k1 + 1)
+            denominator = term_freqs + self.k1 * (
+                1 - self.b + self.b * (self.doc_lens_array[doc_indices] / self.avgdl)
+            )
+            scores[doc_indices] += (idf_score * query_weight) * (numerator / denominator)
 
         # Fast top-k selection
         k = min(k, len(scores))

@@ -20,7 +20,7 @@ from typing import Dict
 class LLMJudge:
     """LLM-based evaluation for language quality."""
 
-    def __init__(self, llm_chat=None, model_name: str = "deepseek"):
+    def __init__(self, llm_chat=None, model_name: str = "gpt-5.5"):
         """
         Initialize LLM Judge.
 
@@ -131,7 +131,7 @@ def main():
 Usage:
     from metrics.llm_judge import LLMJudge
 
-    judge = LLMJudge(model_name='deepseek')
+    judge = LLMJudge(model_name='gpt-5.5')
     scores = judge.evaluate(generated_text)
 
     # Returns:

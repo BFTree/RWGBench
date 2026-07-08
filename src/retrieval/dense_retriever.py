@@ -1,9 +1,8 @@
 """
-Dense retrieval using BGE/GritLM embeddings and FAISS.
+Dense retrieval using BGE embeddings and FAISS.
 
 References:
 - BGE: Xiao et al. "C-Pack: Packaged Resources To Advance General Chinese Embedding" (2023)
-- GritLM: Muennighoff et al. "Generative Representational Instruction Tuning" (2024)
 - Dense retrieval: Karpukhin et al. "Dense Passage Retrieval for Open-Domain Question Answering" (EMNLP 2020)
 - FAISS: Johnson et al. "Billion-scale similarity search with GPUs" (IEEE Trans 2019)
 """
@@ -14,6 +13,7 @@ from typing import List, Dict, Tuple
 from pathlib import Path
 import pickle
 from tqdm import tqdm
+import os
 
 
 class DenseRetriever:
@@ -27,7 +27,6 @@ class DenseRetriever:
             model_name: HuggingFace model name for encoding
                 - "BAAI/bge-large-en-v1.5" (recommended, 1024-dim)
                 - "BAAI/bge-base-en-v1.5" (smaller, 768-dim)
-                - "GritLM/GritLM-7B" (requires transformers<=4.36)
             device: Device to use ('cuda' or 'cpu')
         """
         if device is None:
@@ -35,14 +34,11 @@ class DenseRetriever:
 
         self.device = device
         self.model_name = model_name
-        self.is_gritlm = "gritlm" in model_name.lower()
         self.is_bge = "bge" in model_name.lower()
 
         print(f"Loading encoder: {model_name}")
 
-        if self.is_gritlm:
-            self._load_gritlm(model_name)
-        elif self.is_bge:
+        if self.is_bge:
             self._load_bge(model_name)
         else:
             self._load_standard_model(model_name)
@@ -50,33 +46,6 @@ class DenseRetriever:
         self.index = None
         self.doc_ids = []
         self.embeddings = None
-
-    def _load_gritlm(self, model_name: str):
-        """Load GritLM model using the gritlm library (required)."""
-        try:
-            from gritlm import GritLM
-        except ImportError:
-            raise ImportError(
-                "gritlm library is required for GritLM models. "
-                "Install with: pip install gritlm"
-            )
-
-        try:
-            # Load GritLM in embedding mode only (saves memory)
-            self.model = GritLM(model_name, torch_dtype="auto", mode="embedding")
-            self.tokenizer = None  # GritLM handles tokenization internally
-            print(f"✓ GritLM loaded successfully (embedding mode)")
-        except Exception as e:
-            raise RuntimeError(
-                f"Failed to load GritLM model: {e}\n"
-                "Make sure you have the gritlm library installed: pip install gritlm\n"
-                "And sufficient GPU memory for the model."
-            )
-
-    @staticmethod
-    def _gritlm_instruction(instruction: str) -> str:
-        """Wrap instruction in GritLM format."""
-        return "<|user|>\n" + instruction + "\n<|embed|>\n" if instruction else "<|embed|>\n"
 
     def _load_bge(self, model_name: str):
         """Load BGE model using transformers."""
@@ -111,9 +80,7 @@ class DenseRetriever:
         Returns:
             Numpy array of embeddings (n_texts, embedding_dim)
         """
-        if self.is_gritlm:
-            return self._encode_gritlm(texts, batch_size, max_length, is_query)
-        elif self.is_bge:
+        if self.is_bge:
             return self._encode_bge(texts, batch_size, is_query)
         else:
             return self._encode_standard(texts, batch_size, max_length)
@@ -146,36 +113,6 @@ class DenseRetriever:
                 # BGE uses CLS token embedding
                 batch_embeddings = outputs.last_hidden_state[:, 0, :].cpu().numpy()
                 embeddings.append(batch_embeddings)
-
-        return np.vstack(embeddings)
-
-    def _encode_gritlm(self, texts: List[str], batch_size: int,
-                       max_length: int, is_query: bool) -> np.ndarray:
-        """Encode using GritLM with instructions."""
-        # GritLM uses different instructions for queries vs documents
-        if is_query:
-            instruction = self._gritlm_instruction(
-                "Given a scientific paper query, retrieve relevant papers that should be cited."
-            )
-        else:
-            instruction = self._gritlm_instruction("")  # No instruction for documents
-
-        embeddings = []
-
-        for i in tqdm(range(0, len(texts), batch_size), desc="Encoding"):
-            batch_texts = texts[i:i + batch_size]
-
-            # GritLM encode method
-            batch_embeddings = self.model.encode(
-                batch_texts,
-                instruction=instruction,
-                max_length=max_length
-            )
-
-            if isinstance(batch_embeddings, torch.Tensor):
-                batch_embeddings = batch_embeddings.cpu().numpy()
-
-            embeddings.append(batch_embeddings)
 
         return np.vstack(embeddings)
 
@@ -293,20 +230,62 @@ class DenseRetriever:
             quantizer = faiss.IndexFlatIP(dimension)
             self.index = faiss.IndexIVFFlat(quantizer, dimension, nlist, faiss.METRIC_INNER_PRODUCT)
 
-            # Train the index (clustering)
-            print("Training IVF index...")
-            self.index.train(self.embeddings)
+            # Fit the FAISS IVF clustering on stored document embeddings.
+            # This is index construction only; it does not train or update the
+            # dense encoder model. Fitting on all 1M+ embeddings is
+            # unnecessarily slow; FAISS IVF only needs a representative sample.
+            train_size = int(
+                min(
+                    n_docs,
+                    max(nlist * 100, 100000),
+                    int(os.environ.get("RWGBENCH_FAISS_TRAIN_SIZE", "200000"))
+                )
+            )
+            if train_size < n_docs:
+                rng = np.random.default_rng(202601)
+                train_indices = rng.choice(n_docs, size=train_size, replace=False)
+                train_embeddings = np.ascontiguousarray(self.embeddings[train_indices])
+                print(f"Fitting IVF clustering on {train_size}/{n_docs} sampled embeddings...")
+            else:
+                train_embeddings = np.ascontiguousarray(self.embeddings)
+                print(f"Fitting IVF clustering on all {n_docs} embeddings...")
 
-            # Set search parameters
-            # nprobe: number of clusters to search (higher = more accurate but slower)
-            # nprobe = sqrt(nlist) is a good balance
-            self.index.nprobe = max(10, int(np.sqrt(nlist)))
-            print(f"Search will use nprobe={self.index.nprobe} clusters")
+            self.index.train(train_embeddings)
+
+            self._configure_faiss_search()
 
         # Add vectors to index
         self.index.add(self.embeddings)
 
         print(f"✓ FAISS index built: {self.index.ntotal} vectors")
+
+    def _configure_faiss_search(self):
+        """Set FAISS IVF search parameters after building or loading an index."""
+        if self.index is None or not hasattr(self.index, "nprobe"):
+            return
+
+        nlist = getattr(self.index, "nlist", 0)
+        if nlist:
+            self.index.nprobe = min(nlist, max(10, int(np.sqrt(nlist))))
+        else:
+            self.index.nprobe = max(10, getattr(self.index, "nprobe", 1))
+
+        print(f"Search will use nprobe={self.index.nprobe} clusters")
+
+    def save_faiss_index(self, save_path: str):
+        """Persist the built FAISS index so later runs do not retrain IVF."""
+        if self.index is None:
+            return
+        try:
+            import faiss
+        except ImportError:
+            return
+
+        index_path = Path(f"{save_path}_faiss.index")
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        print(f"Saving FAISS index to {index_path}...")
+        faiss.write_index(self.index, str(index_path))
+        print("✓ FAISS index saved")
 
     def save_index(self, save_path: str):
         """
@@ -329,6 +308,8 @@ class DenseRetriever:
         with open(f"{save_path}_config.pkl", 'wb') as f:
             pickle.dump({'model_name': self.model_name}, f)
 
+        self.save_faiss_index(str(save_path))
+
         print(f"Index saved to {save_path}_*")
 
     def load_index(self, load_path: str):
@@ -340,25 +321,42 @@ class DenseRetriever:
         """
         load_path = Path(load_path)
 
+        # Load doc IDs first; they are required whether we load FAISS directly
+        # or rebuild it from stored embeddings.
+        doc_ids_path = f"{load_path}_doc_ids.pkl"
+        with open(doc_ids_path, 'rb') as f:
+            self.doc_ids = pickle.load(f)
+
+        # Prefer a persisted FAISS index when available. Rebuilding the IVF
+        # index for 1M+ papers is expensive and should not happen per run.
+        faiss_index_path = Path(f"{load_path}_faiss.index")
+        if faiss_index_path.exists():
+            try:
+                import faiss
+                print(f"Loading FAISS index from {faiss_index_path}...")
+                self.index = faiss.read_index(str(faiss_index_path))
+                self._configure_faiss_search()
+                print(f"Loaded {len(self.doc_ids)} document ids")
+                print(f"✓ Index loaded from {load_path}")
+                return
+            except ImportError:
+                print("ERROR: FAISS not installed. Install with: pip install faiss-cpu")
+                return
+
         # Load embeddings
         embeddings_path = f"{load_path}_embeddings.npy"
         if not Path(embeddings_path).exists():
             print(f"ERROR: Embeddings not found at {embeddings_path}")
             return
-
         print(f"Loading embeddings from {embeddings_path}...")
         self.embeddings = np.load(embeddings_path)
-
-        # Load doc IDs
-        doc_ids_path = f"{load_path}_doc_ids.pkl"
-        with open(doc_ids_path, 'rb') as f:
-            self.doc_ids = pickle.load(f)
 
         print(f"Loaded {len(self.doc_ids)} document embeddings")
 
         # Rebuild FAISS index (IVF if large corpus)
         print("Building FAISS index...")
         self._build_faiss_index()
+        self.save_faiss_index(str(load_path))
 
         print(f"✓ Index loaded from {load_path}")
 

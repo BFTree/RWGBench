@@ -1,0 +1,31 @@
+__pycache__/
+*.py[cod]
+*.log
+*.aux
+*.out
+*.toc
+.DS_Store
+
+# Local environments
+.venv/
+venv/
+.conda/
+
+# Large local artifacts
+data/
+data/*.json
+data/*.jsonl
+data/*.zip
+data/*.tar.gz
+results/**/*.json
+results/**/*.jsonl
+results/**/*.csv
+results/**/*.tex
+index/
+models/*/
+
+!results/README.md
+!results/gold100_dataset_summary.json
+!results/evaluated_gold100/
+!results/evaluated_gold100/*.json
+!models/README.md

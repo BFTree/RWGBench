@@ -1,0 +1,27 @@
+{
+  "dataset": "data/gold100_papers.json",
+  "selection_rule": "peer-reviewed accepted OpenReview papers with normalized exact title match",
+  "paper_count": 100,
+  "match_distribution": {
+    "normalized_title_exact": 100
+  },
+  "venue_distribution": {
+    "ICLR": 42,
+    "NeurIPS": 34,
+    "ICML": 24
+  },
+  "year_distribution": {
+    "2023": 2,
+    "2024": 61,
+    "2025": 37
+  },
+  "venue_year_distribution": {
+    "ICLR 2024": 12,
+    "ICLR 2025": 30,
+    "ICML 2024": 19,
+    "ICML 2025": 5,
+    "NeurIPS 2023": 2,
+    "NeurIPS 2024": 30,
+    "NeurIPS 2025": 2
+  }
+}

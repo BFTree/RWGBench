@@ -12,8 +12,9 @@ References:
 
 from typing import Dict
 from rouge_score import rouge_scorer
-from bert_score import score as bert_score
+from bert_score import BERTScorer
 from transformers import AutoTokenizer
+import torch
 
 
 class TextMetrics:
@@ -24,12 +25,25 @@ class TextMetrics:
         self.rouge_scorer = rouge_scorer.RougeScorer(['rougeL'], use_stemmer=True)
         self.bertscore_model = bertscore_model
         self._tokenizer = None
+        self._bert_scorer = None
 
     def _get_tokenizer(self):
         """Lazy load tokenizer for truncation."""
         if self._tokenizer is None:
             self._tokenizer = AutoTokenizer.from_pretrained(self.bertscore_model)
         return self._tokenizer
+
+    def _get_bert_scorer(self):
+        """Lazy load and reuse the BERTScore model."""
+        if self._bert_scorer is None:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            self._bert_scorer = BERTScorer(
+                model_type=self.bertscore_model,
+                num_layers=9,
+                rescale_with_baseline=False,
+                device=device,
+            )
+        return self._bert_scorer
 
     def _truncate_text(self, text: str, max_tokens: int = 510) -> str:
         """Truncate text to max_tokens using tokenizer."""
@@ -76,14 +90,7 @@ class TextMetrics:
         generated_text = self._truncate_text(generated_text)
         reference_text = self._truncate_text(reference_text)
 
-        P, R, F1 = bert_score(
-            [generated_text],
-            [reference_text],
-            model_type=self.bertscore_model,
-            num_layers=9,
-            rescale_with_baseline=False,
-            verbose=False
-        )
+        P, R, F1 = self._get_bert_scorer().score([generated_text], [reference_text])
 
         return {
             'bertscore_precision': float(P[0]),
